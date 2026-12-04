@@ -1,0 +1,20 @@
+# Build output (the .dmg is built by CI and attached to Releases, not committed)
+dist/
+*.dmg
+
+# macOS
+.DS_Store
+._*
+.fseventsd/
+.Spotlight-V100/
+.Trashes
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# Editors
+.vscode/
+.idea/
+*.swp

@@ -1,0 +1,13 @@
+# Keep Unix line endings for scripts and text, whatever OS edits them.
+* text=auto eol=lf
+*.sh  text eol=lf
+*.command text eol=lf
+*.py  text eol=lf
+*.yml text eol=lf
+*.md  text eol=lf
+*.txt text eol=lf
+
+# Binary files
+*.png binary
+*.tiff binary
+*.dmg binary
