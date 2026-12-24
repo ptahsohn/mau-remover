@@ -1,7 +1,8 @@
 # Runs on every push and pull request:
-#   1. lint   - ShellCheck on both scripts (Linux)
+#   1. lint   - ShellCheck on the scripts (Linux)
 #   2. test   - the automated tests (Linux and macOS)
-#   3. build  - builds the .dmg on a macOS machine and keeps it for 30 days
+#   3. real   - installs real Office packages on a throwaway Mac
+#   4. build  - builds the .dmg on a macOS machine and keeps it for 30 days
 #               (download it from the run's "Artifacts" section)
 #
 # Pushing a version tag such as v2.2.0 also creates a GitHub Release with
@@ -26,7 +27,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Run ShellCheck
-        run: shellcheck -s bash src/ms_autoupdate_removal.sh build_dmg.sh
+        run: shellcheck -s bash src/ms_autoupdate_removal.sh build_dmg.sh tests/real_mac.sh
 
   test:
     name: Tests (${{ matrix.os }})
@@ -43,10 +44,25 @@ jobs:
           python-version: "3.12"
       - name: Run tests
         run: python3 -m unittest discover -s tests -v
+      - name: Run tests with the bash that ships with macOS
+        if: runner.os == 'macOS'
+        env:
+          TEST_BASH: /bin/bash
+        run: python3 -m unittest discover -s tests -v
+
+  real:
+    name: Real Mac
+    needs: test
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install, update and remove for real
+        run: bash tests/real_mac.sh
 
   build:
     name: Build disk image
-    needs: test
+    needs: [test, real]
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4

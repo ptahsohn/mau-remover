@@ -1,23 +1,22 @@
 #!/bin/bash
 #
-# ms_autoupdate_removal.sh  -  v2.2
+# ms_autoupdate_removal.sh  -  v3.0
 #
-# Turns off Microsoft AutoUpdate (MAU) on macOS by stopping its background
-# services and moving its four components into a backup folder.
-# Nothing is deleted unless you ask for it with --no-backup, so the change
-# can be undone at any time with --restore.
+# Keeps Office for Mac up to date WITHOUT Microsoft AutoUpdate (MAU).
+# It removes MAU, compares your Office versions with Microsoft's latest, and
+# installs Microsoft's own packages with the AutoUpdate component left out.
 #
 # Usage:
-#   ./ms_autoupdate_removal.sh                Friendly menu (also what double-click opens)
-#   ./ms_autoupdate_removal.sh --remove       Remove (with backup)
-#   ./ms_autoupdate_removal.sh --remove --dry-run   Show what would happen, change nothing
-#   ./ms_autoupdate_removal.sh --restore      Put the components back, turn updates on again
-#   ./ms_autoupdate_removal.sh --no-backup    Remove permanently (no undo)
+#   ./ms_autoupdate_removal.sh                   Friendly menu (what double-click opens)
+#   ./ms_autoupdate_removal.sh --status          Compare installed and latest versions
+#   ./ms_autoupdate_removal.sh --update          Update the Office apps that are behind
+#   ./ms_autoupdate_removal.sh --remove          Remove Microsoft AutoUpdate
+#   ./ms_autoupdate_removal.sh --enable-updates  Install a fresh AutoUpdate from Microsoft
+#   Add --dry-run to --update, --remove or --enable-updates to change nothing.
 #
-# Monthly reminder (run WITHOUT sudo):
-#   ./ms_autoupdate_removal.sh --remind       Pop-up on the 2nd Wednesday of each month
-#   ./ms_autoupdate_removal.sh --remind-off   Remove the reminder
-#   ./ms_autoupdate_removal.sh --update-cycle Guided update: restore > update > remove
+# Reminder (run WITHOUT sudo):
+#   ./ms_autoupdate_removal.sh --remind          Pop-up only when Office is behind
+#   ./ms_autoupdate_removal.sh --remind-off      Remove the reminder
 #
 #   ./ms_autoupdate_removal.sh --help
 #
@@ -25,37 +24,36 @@
 
 set -u
 
-VERSION="2.2"
-UPDATE_URL="https://learn.microsoft.com/en-us/officeupdates/update-history-office-for-mac"
+VERSION="3.0"
+LINK="https://go.microsoft.com/fwlink/p/?linkid="
+SUITE_LINK=525133
+MAU_LINK=830196
+SIGNER="Developer ID Installer: Microsoft Corporation (UBF8T346G9)"
+MIN_MACOS=15          # current Office builds need macOS 15 or later
 
-# Test hook only: prefixes every path so the script can be tried on a fake
-# folder tree. Leave unset in normal use.
+# Test hook only: prefixes /Applications, /Library and /Users/Shared.
 ROOT="${MAU_TEST_ROOT:-}"
-BACKUP_BASE="${ROOT}/Users/Shared/MAU_Backup"
 
-# ---------------------------------------------------------------------------
-# The four components
-# ---------------------------------------------------------------------------
-PATHS=(
+# Office apps and Microsoft's permanent download links for their installers.
+# OneNote has no installer link; its package sits beside the suite's.
+APPS=(Word Excel PowerPoint Outlook OneNote)
+LINKS=(525134 525135 525136 525137 "")
+
+MAU_PATHS=(
   "/Library/Application Support/Microsoft/MAU2.0/Microsoft AutoUpdate.app"
   "/Library/LaunchAgents/com.microsoft.update.agent.plist"
   "/Library/LaunchDaemons/com.microsoft.autoupdate.helper.plist"
   "/Library/PrivilegedHelperTools/com.microsoft.autoupdate.helper"
 )
-NAMES=(
-  "Microsoft AutoUpdate.app"
-  "com.microsoft.update.agent.plist"
-  "com.microsoft.autoupdate.helper.plist"
-  "com.microsoft.autoupdate.helper"
-)
-DESCS=(
-  "The updater app itself. It checks for, downloads and installs Office updates."
-  "Starts the update check in the background every time you log in."
-  "Registers the privileged helper below as a system service at startup."
-  "Runs with administrator rights so updates install without asking you."
-)
-STATUS=()
-SIZE=()
+OLD_BACKUPS="${ROOT}/Users/Shared/MAU_Backup"
+
+REMIND_LABEL="local.office-update-reminder"
+REMIND_DIR="${HOME}/Library/Application Support/MAU-Reminder"
+REMIND_SCRIPT="$REMIND_DIR/ms_autoupdate_removal.sh"
+REMIND_LAUNCHER="$REMIND_DIR/Update Office.command"
+REMIND_SNOOZE="$REMIND_DIR/snooze_until"
+REMIND_PLIST="${HOME}/Library/LaunchAgents/${REMIND_LABEL}.plist"
+REMIND_HOUR=10
 
 # ---------------------------------------------------------------------------
 # Presentation helpers
@@ -70,89 +68,52 @@ fi
 say()   { printf '%s\n' "$*"; }
 title() { printf '\n%s%s%s\n' "$BOLD" "$*" "$RST"; }
 warn()  { printf '%s! %s%s\n' "$YEL" "$*" "$RST"; }
-fail()  { printf '%sError: %s%s\n' "$RED" "$*" "$RST" >&2; exit 1; }
+error() { printf '%sError: %s%s\n' "$RED" "$*" "$RST" >&2; }
+fail()  { error "$*"; exit 1; }
 
-# Ask for Enter (continue) or Esc (cancel). Returns 0 for Enter, 1 for Esc.
-# Space and other keys are ignored so nothing proceeds by accident.
+# Enter = continue (0), Esc = cancel (1). Other keys are ignored.
 ask_enter_or_esc() {
   local key
-  # Inside --update-cycle the user has already agreed once; don't ask again.
   [ "$ASSUME_YES" -eq 1 ] && return 0
   printf '\n%s%s%s ' "$CYN" "$1" "$RST"
   while :; do
     IFS= read -rsn1 key </dev/tty || return 1
     if [ "$key" = $'\e' ]; then
-      # Swallow the rest of arrow/function key sequences.
-      while IFS= read -rsn1 -t 1 _ </dev/tty; do :; done
-      printf '\n'
-      return 1
+      while IFS= read -rsn1 -t 1 _ </dev/tty; do :; done   # rest of an arrow key
+      printf '\n'; return 1
     elif [ -z "$key" ]; then
-      printf '\n'
-      return 0
+      printf '\n'; return 0
     fi
   done
 }
 
-cancelled() {
-  say ""
-  say "Cancelled. Nothing was changed."
-  exit 2
-}
-
-size_of() {
-  local s
-  s=$(du -sh "$1" 2>/dev/null | awk '{print $1}')
-  printf '%s' "${s:--}"
-}
-
-# Status cell padded BEFORE colouring, so the columns stay aligned.
-status_cell() {
-  local cell
-  cell=$(printf '%-13s' "$1")
-  case "$1" in
-    Exists|Removed|Restored|"Would remove"|"Would restore") printf '%s%s%s' "$GRN" "$cell" "$RST" ;;
-    Failed)                                                 printf '%s%s%s' "$RED" "$cell" "$RST" ;;
-    *)                                                      printf '%s%s%s' "$DIM" "$cell" "$RST" ;;
-  esac
-}
-
-print_table() {
-  local w=4 i p dashes
-  for p in "${PATHS[@]}"; do [ "${#p}" -gt "$w" ] && w=${#p}; done
-  dashes=$(printf '%*s' "$w" '' | tr ' ' '-')
-  printf '%-3s | %-*s | %-13s | %6s\n' "No" "$w" "File" "Status" "Size"
-  printf -- '----+-%s-+---------------+-------\n' "$dashes"
-  for i in "${!PATHS[@]}"; do
-    printf '%-3s | %-*s | %s | %6s\n' "$((i + 1))" "$w" "${PATHS[$i]}" \
-      "$(status_cell "${STATUS[$i]}")" "${SIZE[$i]}"
-  done
-}
+cancelled() { say ""; say "Cancelled. Nothing was changed."; exit 2; }
 
 # ---------------------------------------------------------------------------
 # System helpers
 # ---------------------------------------------------------------------------
 DRY_RUN=0
 ASSUME_YES=0
-SUDO=""
+WORK=""      # downloads, owned by you
+STAGE=""     # verified copies, owned by root
 
-run() {
-  if [ "$DRY_RUN" -eq 1 ]; then
-    say "${DIM}  [dry-run] $*${RST}"
-    return 0
-  fi
-  $SUDO "$@"
-}
+as_root() { if [ "$(id -u)" -eq 0 ]; then "$@"; else sudo "$@"; fi; }
 
 get_admin_rights() {
-  [ "$DRY_RUN" -eq 1 ] && return 0
-  [ -n "$ROOT" ] && return 0
   [ "$(id -u)" -eq 0 ] && return 0
   say ""
-  say "Administrator rights are needed to change files in /Library."
-  say "macOS will now ask for your login password (nothing appears as you type)."
+  say "Administrator rights are needed for the next step."
+  say "Type your login password if asked (nothing appears as you type)."
   sudo -v || fail "Could not get administrator rights. Nothing was changed."
-  SUDO="sudo"
 }
+
+# shellcheck disable=SC2329  # called through "trap ... EXIT"
+cleanup() {
+  [ -n "$WORK" ] && rm -rf "$WORK"
+  case "$STAGE" in /tmp/office-update.*) as_root rm -rf "$STAGE" ;; esac
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM
 
 console_uid() {
   local user
@@ -160,407 +121,415 @@ console_uid() {
   [ -n "$user" ] && [ "$user" != "root" ] && id -u "$user" 2>/dev/null
 }
 
-can_manage_services() { [ -z "$ROOT" ] && command -v launchctl >/dev/null 2>&1; }
-
-stop_services() {
-  can_manage_services || return 0
-  local uid
-  say "Stopping the update services..."
-  run launchctl bootout system/com.microsoft.autoupdate.helper >/dev/null 2>&1
-  uid=$(console_uid) && run launchctl bootout "gui/$uid/com.microsoft.update.agent" >/dev/null 2>&1
-  run pkill -x "Microsoft AutoUpdate" >/dev/null 2>&1
-  run pkill -x "Microsoft Update Assistant" >/dev/null 2>&1
-  run pkill -f "com.microsoft.autoupdate.helper" >/dev/null 2>&1
-  return 0
-}
-
-start_services() {
-  can_manage_services || return 0
-  local uid
-  say "Starting the update services again..."
-  run launchctl bootstrap system /Library/LaunchDaemons/com.microsoft.autoupdate.helper.plist >/dev/null 2>&1
-  uid=$(console_uid) && run launchctl bootstrap "gui/$uid" /Library/LaunchAgents/com.microsoft.update.agent.plist >/dev/null 2>&1
-  return 0
-}
-
-office_running() {
-  [ -n "$ROOT" ] && return 1
-  local app found=""
-  for app in "Microsoft Word" "Microsoft Excel" "Microsoft PowerPoint" "Microsoft Outlook" "Microsoft OneNote"; do
-    pgrep -x "$app" >/dev/null 2>&1 && found="$found ${app#Microsoft }"
+mau_present() {
+  local p
+  for p in "${MAU_PATHS[@]}"; do
+    if [ -e "$ROOT$p" ] || [ -L "$ROOT$p" ]; then return 0; fi
   done
-  [ -n "$found" ] && { warn "These Office apps are open:$found"; warn "Quitting them first is safest, though not required."; }
-  return 0
-}
-
-scan() {
-  EXISTING=0
-  local i full
-  for i in "${!PATHS[@]}"; do
-    full="${ROOT}${PATHS[$i]}"
-    if [ -e "$full" ] || [ -L "$full" ]; then
-      STATUS[i]="Exists"; SIZE[i]=$(size_of "$full"); EXISTING=$((EXISTING + 1))
-    else
-      STATUS[i]="Not found"; SIZE[i]="-"
-    fi
-  done
+  return 1
 }
 
 # ---------------------------------------------------------------------------
-# Screens
+# Versions
 # ---------------------------------------------------------------------------
-show_help() {
-  awk 'NR > 2 && /^#/ { sub(/^# ?/, ""); print; next } NR > 2 { exit }' "$0"
-  exit 0
+app_path() { printf '%s' "$ROOT/Applications/Microsoft $1.app"; }
+
+installed_version() {
+  defaults read "$(app_path "$1")/Contents/Info" CFBundleVersion 2>/dev/null
 }
 
-mau_installed() { [ -e "${ROOT}${PATHS[0]}" ]; }
-
-# Newest backup folder that has a manifest (names are date-times, so the
-# alphabetical glob order is also the time order).
-latest_backup() {
-  local d last=""
-  for d in "$BACKUP_BASE"/*/; do
-    [ -f "${d}manifest.txt" ] && last="${d%/}"
+# True when version $1 is older than $2. Compares the first $3 parts (default 3).
+older_than() {
+  local parts=${3:-3} i x y a b
+  IFS=. read -r -a a <<<"$1"
+  IFS=. read -r -a b <<<"$2"
+  for ((i = 0; i < parts; i++)); do
+    x=${a[i]:-0}; y=${b[i]:-0}
+    x=${x//[!0-9]/}; y=${y//[!0-9]/}
+    x=$((10#${x:-0})); y=$((10#${y:-0}))
+    [ "$x" -lt "$y" ] && return 0
+    [ "$x" -gt "$y" ] && return 1
   done
-  [ -n "$last" ] && printf '%s' "$last"
+  return 1
 }
 
-show_intro() {
-  [ "$ASSUME_YES" -eq 1 ] && { title "Turning automatic updates off again..."; return; }
-  title "Microsoft AutoUpdate Removal  (v$VERSION)"
-  [ "$DRY_RUN" -eq 1 ] && say "${YEL}DRY RUN: nothing will be changed.${RST}"
-  say ""
-  say "${BOLD}What this does${RST}"
-  say "  Stops Microsoft AutoUpdate (MAU) from checking for and installing"
-  say "  Office updates on this Mac. Word, Excel, PowerPoint and Outlook keep"
-  if [ "$NO_BACKUP" -eq 1 ]; then
-    say "  working. ${RED}--no-backup is on: the components are deleted for good.${RST}"
-  else
-    say "  working. The components are moved to a backup folder, not deleted:"
-    say "  ${DIM}$BACKUP_BASE/<date-time>${RST}"
-  fi
-  say ""
-  say "${BOLD}The trade-off${RST}"
-  say "  Office will no longer receive security fixes on its own. Plan to"
-  say "  update manually from time to time."
-  say ""
-  say "${BOLD}How to turn updates back on later${RST}"
-  say "  1. Run this script again with --restore  (puts everything back), or"
-  say "  2. Download the latest Office update from Microsoft:"
-  say "     ${CYN}$UPDATE_URL${RST}"
-  say "  ${DIM}Note: installing or updating Office from Microsoft's installer also${RST}"
-  say "  ${DIM}puts AutoUpdate back, so you may need to run this script again after.${RST}"
-  say ""
-  say "${BOLD}The components that make automatic updates work${RST}"
+from_microsoft() {
+  local host=${1#https://}
+  [ "$host" != "$1" ] || return 1
+  host=${host%%/*}
+  case "$host" in
+    *[!a-zA-Z0-9.-]*) return 1 ;;
+    *.microsoft.com|*.static.microsoft) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# Follow one of Microsoft's permanent links to the real package address.
+resolve_link() {
+  local url
+  url=$(curl -fsSIL --retry 2 --connect-timeout 20 --max-time 60 \
+          --proto '=https' --proto-redir '=https' \
+          -o /dev/null -w '%{url_effective}' "$LINK$1") || return 1
+  from_microsoft "$url" || return 1
+  case "$url" in *.pkg) printf '%s' "$url" ;; *) return 1 ;; esac
+}
+
+# "…/Microsoft_Word_16.118.26121929_Installer.pkg" -> "16.118.26121929"
+version_in_url() {
+  printf '%s' "${1##*/}" | sed -n -E 's/^.*_([0-9]+(\.[0-9]+)+)_(Installer|Updater)\.pkg$/\1/p'
+}
+
+package_url() {     # $1 = index in APPS
+  local url v
+  if [ -n "${LINKS[$1]}" ]; then resolve_link "${LINKS[$1]}"; return; fi
+  url=$(resolve_link "$SUITE_LINK") || return 1
+  v=$(version_in_url "$url"); [ -n "$v" ] || return 1
+  printf '%s/Microsoft_%s_%s_Updater.pkg' "${url%/*}" "${APPS[$1]}" "$v"
+}
+
+# Fills HAVE, LATEST, URL and STATE for each app, and the counters.
+HAVE=(); LATEST=(); URL=(); STATE=()
+scan_office() {
   local i
-  for i in "${!NAMES[@]}"; do
-    say "  $((i + 1)). ${NAMES[$i]}"
-    say "     ${DIM}${DESCS[$i]}${RST}"
+  INSTALLED=0; BEHIND=0; UNKNOWN=0
+  for i in "${!APPS[@]}"; do
+    HAVE[i]=""; LATEST[i]=""; URL[i]=""; STATE[i]="Not installed"
+    [ -d "$(app_path "${APPS[$i]}")" ] || continue
+    INSTALLED=$((INSTALLED + 1))
+    if [ -d "$(app_path "${APPS[$i]}")/Contents/_MASReceipt" ]; then
+      STATE[i]="App Store"; HAVE[i]=$(installed_version "${APPS[$i]}"); continue
+    fi
+    HAVE[i]=$(installed_version "${APPS[$i]}")
+    URL[i]=$(package_url "$i") && LATEST[i]=$(version_in_url "${URL[$i]}")
+    if [ -z "${HAVE[$i]}" ] || [ -z "${LATEST[$i]}" ]; then
+      STATE[i]="Unknown"; UNKNOWN=$((UNKNOWN + 1))
+    elif older_than "${HAVE[$i]}" "${LATEST[$i]}"; then
+      STATE[i]="Behind"; BEHIND=$((BEHIND + 1))
+    else
+      STATE[i]="Up to date"
+    fi
   done
 }
 
-# ---------------------------------------------------------------------------
-# Remove
-# ---------------------------------------------------------------------------
-do_remove() {
-  show_intro
-  ask_enter_or_esc "Press Enter to check this Mac, or Esc to cancel." || cancelled
-
-  scan
-  title "Microsoft Update Components Check List:"
-  print_table
-  say ""
-  say "Summary:"
-  say "  Total components:    ${#PATHS[@]}"
-  say "  Existing components: $EXISTING"
-
-  if [ "$EXISTING" -eq 0 ]; then
-    say ""
-    say "${GRN}Nothing to remove. Automatic updates are already off.${RST}"
-    exit 0
-  fi
-
-  say ""
-  office_running
-  if [ "$NO_BACKUP" -eq 1 ]; then
-    ask_enter_or_esc "Permanently delete these $EXISTING components? There is no undo. Enter = delete, Esc = cancel." || cancelled
-  else
-    ask_enter_or_esc "Are you sure you want to remove these $EXISTING components? Enter = remove, Esc = cancel." || cancelled
-  fi
-
-  get_admin_rights
-  trap 'say ""; warn "Interrupted. Some items may already be moved. Run --restore to undo."; exit 130' INT
-
-  local ts backup_dir manifest i full dest removed=0 failed=0 skipped=0
-  ts=$(date +%Y-%m-%d_%H%M%S)
-  backup_dir="$BACKUP_BASE/$ts"
-  manifest="$backup_dir/manifest.txt"
-
-  say ""
-  stop_services
-  if [ "$NO_BACKUP" -eq 0 ]; then
-    run mkdir -p "$backup_dir" || fail "Could not create the backup folder. Nothing was removed."
-  fi
-
-  say "Removing components..."
-  for i in "${!PATHS[@]}"; do
-    full="${ROOT}${PATHS[$i]}"
-    if [ "${STATUS[$i]}" != "Exists" ]; then
-      skipped=$((skipped + 1)); continue
-    fi
-    if [ "$NO_BACKUP" -eq 1 ]; then
-      run rm -rf "$full"
-    else
-      dest="$backup_dir${PATHS[$i]}"
-      run mkdir -p "$(dirname "$dest")" && run mv "$full" "$dest"
-    fi
-    if [ "$DRY_RUN" -eq 1 ]; then
-      STATUS[i]="Would remove"; removed=$((removed + 1))
-    elif [ ! -e "$full" ] && [ ! -L "$full" ]; then
-      STATUS[i]="Removed"; removed=$((removed + 1))
-      [ "$NO_BACKUP" -eq 0 ] && printf '%s\n' "${PATHS[$i]}" | $SUDO tee -a "$manifest" >/dev/null
-    else
-      STATUS[i]="Failed"; failed=$((failed + 1))
-    fi
+print_office() {
+  local i colour
+  printf '%-11s | %-16s | %-16s | %s\n' "App" "Installed" "Latest" "Status"
+  printf -- '------------+------------------+------------------+--------------\n'
+  for i in "${!APPS[@]}"; do
+    case "${STATE[$i]}" in
+      "Up to date"|Updated) colour=$GRN ;;
+      Behind|Unknown)       colour=$YEL ;;
+      Failed)               colour=$RED ;;
+      *)                    colour=$DIM ;;
+    esac
+    printf '%-11s | %-16s | %-16s | %s%s%s\n' "${APPS[$i]}" "${HAVE[$i]:--}" \
+      "${LATEST[$i]:--}" "$colour" "${STATE[$i]}" "$RST"
   done
-  trap - INT
+}
 
-  title "Result:"
-  print_table
-  say ""
-  if [ "$DRY_RUN" -eq 1 ]; then
-    say "  Would be removed:     $removed"
-  else
-    say "  Successfully removed: $removed"
-  fi
-  [ "$skipped" -gt 0 ] && say "  Already absent:       $skipped"
-  [ "$failed"  -gt 0 ] && say "  ${RED}Failed:               $failed${RST}"
+macos_supported() {
+  local major
+  major=$(sw_vers -productVersion 2>/dev/null); major=${major%%.*}
+  [ "${major:-0}" -ge "$MIN_MACOS" ] 2>/dev/null
+}
 
-  if [ "$DRY_RUN" -eq 1 ]; then
-    say ""
-    say "Dry run finished. Nothing was changed."
-  else
-    say ""
-    if [ "$NO_BACKUP" -eq 0 ] && [ "$removed" -gt 0 ]; then
-      say "Backup saved in:  ${CYN}$backup_dir${RST}"
-      say "To undo:          ${CYN}'$0' --restore${RST}"
-    fi
-    say "To update manually: ${CYN}$UPDATE_URL${RST}"
-    if [ ! -f "$REMIND_PLIST" ] && [ "$ASSUME_YES" -eq 0 ]; then
-      say ""
-      say "Tip: get a monthly reminder to update Office safely:"
-      say "     ${CYN}'$0' --remind${RST}   (or choose it from the menu)"
-    fi
-    if [ "$failed" -gt 0 ]; then
-      warn "Some items could not be removed. If Terminal lacks Full Disk Access,"
-      warn "grant it in System Settings > Privacy & Security, then run again."
-    fi
-  fi
+do_status() {
+  title "Office versions"
+  say "Asking Microsoft for the latest versions..."
+  scan_office
+  print_office
   say ""
-  say "Thank you."
-  [ "$failed" -eq 0 ]
+  if mau_present; then say "Microsoft AutoUpdate: ${YEL}installed${RST}"
+  else                 say "Microsoft AutoUpdate: ${GRN}not installed${RST}"; fi
+  macos_supported || warn "Current Office builds need macOS $MIN_MACOS or later."
+  [ "$UNKNOWN" -eq 0 ] || { warn "Some versions could not be checked. Are you online?"; return 1; }
 }
 
 # ---------------------------------------------------------------------------
-# Restore
+# Download, verify, install
 # ---------------------------------------------------------------------------
-do_restore() {
-  local backup_dir manifest i full src restored=0 failed=0 found=0
+download() {        # $1 = url, $2 = file
+  from_microsoft "$1" || return 1
+  curl -fL --retry 3 --connect-timeout 20 --proto '=https' --proto-redir '=https' \
+    --progress-bar -o "$2" "$1"
+}
 
-  backup_dir=$(latest_backup)
-  manifest="$backup_dir/manifest.txt"
-  [ -n "$backup_dir" ] || fail "No backup found in $BACKUP_BASE.
-To turn updates back on, install the latest Office update from:
-$UPDATE_URL"
+signed_by_microsoft() {
+  local out
+  out=$(as_root pkgutil --check-signature "$1" 2>/dev/null) || return 1
+  case "$out" in *"signed by a developer certificate issued by Apple"*) ;; *) return 1 ;; esac
+  # The first certificate in the chain is the one that signed the package.
+  printf '%s\n' "$out" | grep -E '^ *1\. ' | head -1 | grep -Fq "1. $SIGNER"
+}
 
-  title "Restore Microsoft AutoUpdate  (v$VERSION)"
+# The package is copied to a root-only folder BEFORE it is checked, so no other
+# program can swap the file between the check and the install.
+verify_and_install() {      # $1 = downloaded file, $2 = "skip-mau" or ""
+  local pkg
+  if [ -z "$STAGE" ]; then
+    STAGE=$(as_root mktemp -d /tmp/office-update.XXXXXX) || { STAGE=""; return 1; }
+  fi
+  pkg="$STAGE/$(basename "$1")"
+  as_root cp "$1" "$pkg" || return 1
+  rm -f "$1"
+  if ! signed_by_microsoft "$pkg"; then
+    error "$(basename "$1") is not signed by Microsoft. It was NOT installed."
+    return 1
+  fi
+  if [ "$2" = "skip-mau" ]; then
+    as_root tee "$STAGE/choices.xml" >/dev/null <<'EOF' || return 1
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<array>
+  <dict>
+    <key>choiceIdentifier</key>
+    <string>com.microsoft.autoupdate</string>
+    <key>choiceAttribute</key>
+    <string>selected</string>
+    <key>attributeSetting</key>
+    <integer>0</integer>
+  </dict>
+</array>
+</plist>
+EOF
+    as_root installer -pkg "$pkg" -target / -applyChoiceChangesXML "$STAGE/choices.xml"
+  else
+    as_root installer -pkg "$pkg" -target /
+  fi || return 1
+  as_root rm -f "$pkg"
+}
+
+wait_until_quit() {
+  local i open
+  while :; do
+    open=""
+    for i in "${!APPS[@]}"; do
+      [ "${STATE[$i]}" = "Behind" ] && pgrep -x "Microsoft ${APPS[$i]}" >/dev/null 2>&1 \
+        && open="$open ${APPS[$i]}"
+    done
+    [ -z "$open" ] && return 0
+    warn "Please save your work and quit:$open"
+    [ "$ASSUME_YES" -eq 1 ] && fail "Office apps are open. Nothing was changed."
+    ask_enter_or_esc "Press Enter once they are closed, or Esc to cancel." || cancelled
+  done
+}
+
+do_update() {
+  local i had_mau=0 file failed=0 updated=0 now
+  title "Update Office  (v$VERSION)"
   [ "$DRY_RUN" -eq 1 ] && say "${YEL}DRY RUN: nothing will be changed.${RST}"
-  say "Using the most recent backup: ${CYN}$backup_dir${RST}"
+  say "Asking Microsoft for the latest versions..."
+  scan_office
+  print_office
   say ""
+  [ "$INSTALLED" -gt 0 ] || fail "No Office apps were found in /Applications."
+  [ "$UNKNOWN" -eq 0 ]   || warn "Some versions could not be checked. Those apps are skipped."
+  if [ "$BEHIND" -eq 0 ]; then
+    [ "$UNKNOWN" -eq 0 ] || fail "Could not check every app. Try again when you are online."
+    say "${GRN}Nothing to update.${RST}"
+    return 0
+  fi
+  macos_supported || fail "Current Office builds need macOS $MIN_MACOS or later. Update macOS first."
+  if [ "$DRY_RUN" -eq 1 ]; then
+    for i in "${!APPS[@]}"; do
+      [ "${STATE[$i]}" = "Behind" ] && say "  [dry-run] download, verify and install ${URL[$i]}"
+    done
+    say "Dry run finished. Nothing was changed."
+    return 0
+  fi
 
-  for i in "${!PATHS[@]}"; do
-    full="${ROOT}${PATHS[$i]}"
-    src="$backup_dir${PATHS[$i]}"
-    if [ -e "$full" ]; then
-      STATUS[i]="Already there"; SIZE[i]=$(size_of "$full")
-    elif grep -Fxq "${PATHS[$i]}" "$manifest" && [ -e "$src" ]; then
-      STATUS[i]="In backup"; SIZE[i]=$(size_of "$src"); found=$((found + 1))
-    else
-      STATUS[i]="Not in backup"; SIZE[i]="-"
-    fi
+  say "Each app is a full installer and can be over 1 GB. AutoUpdate is left out."
+  ask_enter_or_esc "Update $BEHIND app(s)? Enter = download and install, Esc = cancel." || cancelled
+  mau_present && had_mau=1
+
+  WORK=$(mktemp -d "${TMPDIR:-/tmp}/office-download.XXXXXX") || fail "Could not create a temporary folder."
+  for i in "${!APPS[@]}"; do
+    [ "${STATE[$i]}" = "Behind" ] || continue
+    say ""
+    say "Downloading ${APPS[$i]} ${LATEST[$i]}..."
+    download "${URL[$i]}" "$WORK/${URL[$i]##*/}" || fail "The download failed. Nothing was changed."
   done
-  print_table
 
-  [ "$found" -eq 0 ] && { say ""; say "Nothing to restore."; exit 0; }
-
-  ask_enter_or_esc "Restore these $found components and turn automatic updates back on? Enter = restore, Esc = cancel." || cancelled
+  wait_until_quit
   get_admin_rights
-
-  for i in "${!PATHS[@]}"; do
-    [ "${STATUS[$i]}" = "In backup" ] || continue
-    full="${ROOT}${PATHS[$i]}"
-    src="$backup_dir${PATHS[$i]}"
-    run mkdir -p "$(dirname "$full")" && run mv "$src" "$full"
-    if [ "$DRY_RUN" -eq 1 ]; then
-      STATUS[i]="Would restore"; restored=$((restored + 1))
-    elif [ -e "$full" ]; then
-      [ -z "$ROOT" ] && run chown -R root:wheel "$full"
-      STATUS[i]="Restored"; restored=$((restored + 1))
-    else
-      STATUS[i]="Failed"; failed=$((failed + 1))
+  for i in "${!APPS[@]}"; do
+    [ "${STATE[$i]}" = "Behind" ] || continue
+    say ""
+    say "Checking and installing ${APPS[$i]}..."
+    file="$WORK/${URL[$i]##*/}"
+    STATE[i]="Failed"
+    if verify_and_install "$file" skip-mau; then
+      # Trust the version on disk, not the installer's exit code.
+      now=$(installed_version "${APPS[$i]}"); HAVE[i]=$now
+      [ -n "$now" ] && ! older_than "$now" "${LATEST[$i]}" && STATE[i]="Updated"
     fi
+    if [ "${STATE[$i]}" = "Updated" ]; then updated=$((updated + 1)); else failed=$((failed + 1)); fi
   done
-  start_services
+
+  # If AutoUpdate was gone before, make sure no package brought it back.
+  if [ "$had_mau" -eq 0 ] && mau_present; then
+    warn "A package added AutoUpdate. Removing it again."
+    remove_mau || failed=$((failed + 1))
+  fi
 
   title "Result:"
-  print_table
+  print_office
   say ""
-  if [ "$DRY_RUN" -eq 1 ]; then
-    say "  Would be restored:     $restored"
-  else
-    say "  Successfully restored: $restored"
-  fi
-  [ "$failed" -gt 0 ] && say "  ${RED}Failed:                $failed${RST}"
-
-  if [ "$DRY_RUN" -eq 0 ] && [ "$failed" -eq 0 ]; then
-    run rm -rf "$backup_dir"
-    say ""
-    say "Automatic updates are back on. Open any Office app and choose"
-    say "Help > Check for Updates to confirm."
-  fi
-  say ""
-  say "Thank you."
-  [ "$failed" -eq 0 ]
+  say "  Updated: $updated"
+  [ "$failed" -eq 0 ] || say "  ${RED}Problems: $failed${RST}"
+  if mau_present; then warn "Microsoft AutoUpdate is installed. Use --remove to remove it."
+  else say "  Microsoft AutoUpdate: not installed"; fi
+  [ "$failed" -eq 0 ] && [ "$UNKNOWN" -eq 0 ]
 }
 
 # ---------------------------------------------------------------------------
-# Monthly reminder
-#
-# A small per-user schedule (LaunchAgent) runs this script with
-# --reminder-check every day at 10:00 and at each login. The check stays
-# silent unless ALL of these are true:
-#   - automatic updates are off (AutoUpdate.app is not in place),
-#   - today is on or after the 2nd Wednesday of the month,
-#   - you have not done this month's update yet.
-# So a Mac that was off or asleep on the day still gets the reminder later.
+# Remove AutoUpdate, or put it back
 # ---------------------------------------------------------------------------
-REMIND_LABEL="local.office-update-reminder"
-REMIND_DIR="${HOME}/Library/Application Support/MAU-Reminder"
-REMIND_SCRIPT="$REMIND_DIR/ms_autoupdate_removal.sh"
-REMIND_STATE="$REMIND_DIR/last_done"
-REMIND_PLIST="${HOME}/Library/LaunchAgents/${REMIND_LABEL}.plist"
-REMIND_HOUR=10
-
-today() { printf '%s' "${MAU_TEST_TODAY:-$(date +%Y-%m-%d)}"; }
-
-# Day of week (1 = Monday ... 7 = Sunday). BSD date on macOS, GNU elsewhere.
-dow() { date -j -f %Y-%m-%d "$1" +%u 2>/dev/null || date -d "$1" +%u; }
-
-# $1 = YYYY-MM. Prints the day of the month of its 2nd Wednesday.
-second_wednesday() {
-  local d1
-  d1=$(dow "$1-01")
-  printf '%s' $(( 1 + (3 - d1 + 7) % 7 + 7 ))
-}
-
-this_month() { local t; t=$(today); printf '%s' "${t%-*}"; }
-
-done_this_month() { [ "$(cat "$REMIND_STATE" 2>/dev/null)" = "$(this_month)" ]; }
-
-mark_done() {
-  [ "$DRY_RUN" -eq 1 ] && return 0
-  mkdir -p "$REMIND_DIR" && this_month > "$REMIND_STATE"
-}
-
-reminder_due() {
-  local t day
-  t=$(today); day=${t##*-}
-  [ $((10#$day)) -ge "$(second_wednesday "$(this_month)")" ] && ! done_this_month
-}
-
-next_reminder_text() {
-  local t y m day sw
-  t=$(today); y=${t%%-*}; m=${t#*-}; m=${m%%-*}; day=${t##*-}
-  sw=$(second_wednesday "$y-$m")
-  if ! done_this_month; then
-    if [ $((10#$day)) -lt "$sw" ]; then
-      printf '%s-%s-%02d at %s:00' "$y" "$m" "$sw" "$REMIND_HOUR"; return
+remove_mau() {
+  local uid p left=0
+  as_root launchctl bootout system/com.microsoft.autoupdate.helper >/dev/null 2>&1
+  uid=$(console_uid) && as_root launchctl bootout "gui/$uid/com.microsoft.update.agent" >/dev/null 2>&1
+  as_root pkill -x "Microsoft AutoUpdate" >/dev/null 2>&1
+  as_root pkill -x "Microsoft Update Assistant" >/dev/null 2>&1
+  as_root pkill -f "com.microsoft.autoupdate.helper" >/dev/null 2>&1
+  for p in "${MAU_PATHS[@]}"; do
+    if [ ! -e "$ROOT$p" ] && [ ! -L "$ROOT$p" ]; then continue; fi
+    as_root rm -rf "$ROOT$p"
+    if [ -e "$ROOT$p" ] || [ -L "$ROOT$p" ]; then
+      error "Could not remove $p"; left=1
+    else
+      say "  Removed $p"
     fi
-    printf 'due now (it will pop up at %s:00 or your next login)' "$REMIND_HOUR"; return
-  fi
-  m=$((10#$m + 1)); [ "$m" -gt 12 ] && { m=1; y=$((y + 1)); }
-  m=$(printf '%02d' "$m")
-  printf '%s-%s-%02d at %s:00' "$y" "$m" "$(second_wednesday "$y-$m")" "$REMIND_HOUR"
+  done
+  [ "$left" -eq 0 ]
 }
 
-can_use_mac_gui() { [ -z "$ROOT" ] && command -v osascript >/dev/null 2>&1; }
-
-do_reminder_check() {
-  mau_installed && exit 0        # automatic updates are on; nothing to remind
-  reminder_due   || exit 0
-
-  local answer cmd
-  if can_use_mac_gui; then
-    answer=$(osascript \
-      -e 'display dialog "Time for this month'"'"'s Office security update." & return & return & "Click Start update to open Terminal and walk through it (about 10 minutes)." with title "Office update reminder" buttons {"Already done", "Remind me tomorrow", "Start update"} default button "Start update" with icon caution giving up after 3600' \
-      2>/dev/null)
+do_remove() {
+  local p app
+  title "Remove Microsoft AutoUpdate  (v$VERSION)"
+  [ "$DRY_RUN" -eq 1 ] && say "${YEL}DRY RUN: nothing will be changed.${RST}"
+  if ! mau_present; then
+    say "${GRN}Nothing to remove. AutoUpdate is not installed.${RST}"
   else
-    say "[test] Reminder dialog would appear now."
-    answer="button returned:${MAU_TEST_BUTTON:-}"
+    say "This stops AutoUpdate's background services and deletes:"
+    for p in "${MAU_PATHS[@]}"; do
+      if [ -e "$ROOT$p" ] || [ -L "$ROOT$p" ]; then say "  $p"; fi
+    done
+    say ""
+    say "Office keeps working, but stops updating itself. Use --update for that."
+    say "To undo: --enable-updates installs a fresh copy from Microsoft."
+    for app in "Microsoft Defender" "Company Portal" "Windows App"; do
+      [ -d "$ROOT/Applications/$app.app" ] \
+        && warn "$app also gets its updates from AutoUpdate. This tool does not update it."
+    done
+    if [ "$DRY_RUN" -eq 1 ]; then
+      say ""; say "Dry run finished. Nothing was changed."
+      return 0
+    fi
+    ask_enter_or_esc "Remove AutoUpdate? Enter = remove, Esc = cancel." || cancelled
+    get_admin_rights
+    if ! remove_mau; then
+      warn "Allow Terminal under System Settings > Privacy & Security > App Management"
+      warn "(or Full Disk Access), then run this again."
+      return 1
+    fi
+    say "${GRN}AutoUpdate is removed.${RST}"
   fi
+  if [ -d "$OLD_BACKUPS" ]; then
+    say ""
+    say "Version 2 left backups in $OLD_BACKUPS."
+    say "They are no longer used, and you can delete that folder."
+  fi
+  return 0
+}
 
+do_enable_updates() {
+  local url file
+  title "Install Microsoft AutoUpdate  (v$VERSION)"
+  url=$(resolve_link "$MAU_LINK") || fail "Could not reach Microsoft. Nothing was changed."
+  say "This downloads the current AutoUpdate from Microsoft and installs it:"
+  say "  $url"
+  if [ "$DRY_RUN" -eq 1 ]; then say "Dry run finished. Nothing was changed."; return 0; fi
+  ask_enter_or_esc "Turn automatic updates back on? Enter = install, Esc = cancel." || cancelled
+  WORK=$(mktemp -d "${TMPDIR:-/tmp}/office-download.XXXXXX") || fail "Could not create a temporary folder."
+  file="$WORK/${url##*/}"
+  download "$url" "$file" || fail "The download failed. Nothing was changed."
+  get_admin_rights
+  verify_and_install "$file" "" || fail "AutoUpdate was not installed."
+  [ -e "$ROOT${MAU_PATHS[0]}" ] || fail "The installer finished, but AutoUpdate is not in place."
+  say "${GRN}AutoUpdate is installed. Office updates itself again.${RST}"
+}
+
+# ---------------------------------------------------------------------------
+# Reminder
+#
+# A per-user LaunchAgent runs --reminder-check daily at 10:00 and at login. It
+# alerts only when AutoUpdate is absent AND an app is behind by a main release
+# (16.117 -> 16.118). Microsoft ships small builds almost weekly; in 2026 the
+# listed security fixes came with main releases, so small builds stay silent.
+# There is no "already done" button: only the installed version counts.
+# ---------------------------------------------------------------------------
+do_reminder_check() {
+  local until i answer behind=""
+  [ -e "$ROOT${MAU_PATHS[0]}" ] && exit 0
+  macos_supported || exit 0
+  until=$(cat "$REMIND_SNOOZE" 2>/dev/null); until=${until//[!0-9]/}
+  [ "$(date +%s)" -lt "${until:-0}" ] && exit 0
+  scan_office
+  for i in "${!APPS[@]}"; do
+    [ "${STATE[$i]}" = "Behind" ] && older_than "${HAVE[$i]}" "${LATEST[$i]}" 2 \
+      && behind="$behind ${APPS[$i]}"
+  done
+  [ -n "$behind" ] || exit 0
+  behind=${behind# }; behind=${behind// /, }
+
+  answer=$(osascript - "$behind" 2>/dev/null <<'EOF'
+on run argv
+  try
+    tell me to activate
+  end try
+  display dialog "A newer Office release is available for: " & (item 1 of argv) & "." & return & return & "Start update opens Terminal and walks you through it." with title "Office update" buttons {"Next week", "Tomorrow", "Start update"} default button "Start update" with icon caution giving up after 3600
+end run
+EOF
+  )
   case "$answer" in
-    *"Start update"*)
-      cmd="'$REMIND_SCRIPT' --update-cycle"
-      if can_use_mac_gui; then
-        osascript -e 'on run argv' -e 'tell application "Terminal"' -e 'activate' \
-                  -e 'do script (item 1 of argv)' -e 'end tell' -e 'end run' "$cmd" >/dev/null
-      else
-        say "[test] Terminal would open and run: $cmd"
-      fi ;;
-    *"Already done"*) mark_done ;;
-    *) : ;;                       # "Remind me tomorrow" or no answer within an hour
+    *"Start update"*) open -a Terminal "$REMIND_LAUNCHER" ;;
+    *"Next week"*)    snooze 7 ;;
+    *)                snooze 1 ;;
   esac
   exit 0
 }
 
+# A little under N days, so the 10:00 check on that day still runs.
+snooze() { mkdir -p "$REMIND_DIR" && printf '%s\n' $(( $(date +%s) + $1 * 86400 - 7200 )) > "$REMIND_SNOOZE"; }
+
+xml_escape() { printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'; }
+
+reminder_loaded() { launchctl print "gui/$(id -u)/$REMIND_LABEL" >/dev/null 2>&1; }
+
 do_remind_install() {
-  if [ -z "$ROOT" ] && [ "$(id -u)" -eq 0 ]; then
-    fail "Run --remind WITHOUT sudo, so the reminder belongs to your user account."
-  fi
-
-  title "Monthly Office update reminder  (v$VERSION)"
-  [ "$DRY_RUN" -eq 1 ] && say "${YEL}DRY RUN: nothing will be changed.${RST}"
-  say ""
-  say "${BOLD}What you get${RST}"
-  say "  On the 2nd Wednesday of each month at ${REMIND_HOUR}:00 a pop-up appears with"
-  say "  three buttons:"
-  say "    ${BOLD}Start update${RST}        opens Terminal and guides you: restore > update > remove"
-  say "    ${BOLD}Remind me tomorrow${RST}  asks again the next day"
-  say "    ${BOLD}Already done${RST}        stays quiet until next month"
-  say ""
-  say "  If your Mac is off or asleep that day, the pop-up appears at the next"
-  say "  login or ${REMIND_HOUR}:00 instead. It only appears while automatic updates"
-  say "  are off."
-  say ""
-  say "${BOLD}What gets installed (in your user folder only, no password needed)${RST}"
-  say "  ${DIM}$REMIND_SCRIPT${RST}"
-  say "  ${DIM}$REMIND_PLIST${RST}"
-  [ -f "$REMIND_PLIST" ] && say "" && say "${YEL}A reminder is already set up. Continuing will refresh it.${RST}"
-
-  ask_enter_or_esc "Press Enter to set up the reminder, or Esc to cancel." || cancelled
-
-  local uid
+  local uid try
   uid=$(id -u)
-  run mkdir -p "$REMIND_DIR" "$(dirname "$REMIND_PLIST")" || fail "Could not create $REMIND_DIR"
-  if [ "$SELF" != "$REMIND_SCRIPT" ]; then
-    run cp "$SELF" "$REMIND_SCRIPT" || fail "Could not copy the script."
-  fi
-  run chmod 755 "$REMIND_SCRIPT"
+  [ "$uid" -ne 0 ] || fail "Run --remind WITHOUT sudo, so the reminder belongs to your user account."
+  title "Office update reminder  (v$VERSION)"
+  say "Checks daily at ${REMIND_HOUR}:00 and at login. A pop-up appears only when a main"
+  say "Office release (such as 16.118) is newer than yours. Installed for you only:"
+  say "  $REMIND_DIR"
+  say "  $REMIND_PLIST"
+  ask_enter_or_esc "Press Enter to set it up, or Esc to cancel." || cancelled
 
-  if [ "$DRY_RUN" -eq 0 ]; then
-    cat > "$REMIND_PLIST" <<EOF
+  mkdir -p "$REMIND_DIR" "$(dirname "$REMIND_PLIST")" || fail "Could not create $REMIND_DIR"
+  if [ "$SELF" != "$REMIND_SCRIPT" ]; then
+    cp "$SELF" "$REMIND_SCRIPT" || fail "Could not copy the script."
+  fi
+  # shellcheck disable=SC2016  # expanded when the launcher runs
+  printf '#!/bin/bash\nexec /bin/bash "$(dirname "$0")/ms_autoupdate_removal.sh" --update\n' > "$REMIND_LAUNCHER" \
+    || fail "Could not write $REMIND_LAUNCHER"
+  chmod 755 "$REMIND_SCRIPT" "$REMIND_LAUNCHER"
+  rm -f "$REMIND_DIR/last_done" "$REMIND_SNOOZE"      # last_done: version 2's marker
+
+  cat > "$REMIND_PLIST" <<EOF || fail "Could not write $REMIND_PLIST"
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -570,7 +539,7 @@ do_remind_install() {
   <key>ProgramArguments</key>
   <array>
     <string>/bin/bash</string>
-    <string>$REMIND_SCRIPT</string>
+    <string>$(xml_escape "$REMIND_SCRIPT")</string>
     <string>--reminder-check</string>
   </array>
   <key>StartCalendarInterval</key>
@@ -583,201 +552,78 @@ do_remind_install() {
   <key>RunAtLoad</key>
   <true/>
   <key>StandardErrorPath</key>
-  <string>$REMIND_DIR/reminder.log</string>
+  <string>$(xml_escape "$REMIND_DIR/reminder.log")</string>
 </dict>
 </plist>
 EOF
-  else
-    say "${DIM}  [dry-run] write $REMIND_PLIST${RST}"
-  fi
 
-  if can_manage_services; then
-    run launchctl bootout "gui/$uid/$REMIND_LABEL" >/dev/null 2>&1
-    run launchctl bootstrap "gui/$uid" "$REMIND_PLIST" || fail "Could not turn on the reminder schedule."
-  fi
-
-  say ""
-  say "${GRN}Reminder is set.${RST}"
-  say "  Next reminder: ${BOLD}$(next_reminder_text)${RST}"
-  say ""
-  say "  The first time you click Start update, macOS may ask to let the"
-  say "  reminder control Terminal. Click ${BOLD}OK${RST}, or the button cannot open Terminal."
-  say ""
-  say "  To run the update any time:  ${CYN}'$REMIND_SCRIPT' --update-cycle${RST}"
-  say "  To remove the reminder:      open the menu and choose 4"
-  say "  ${DIM}(the reminder keeps its own copy, so you can eject the disk image)${RST}"
-  say ""
-  say "Thank you."
+  # launchd unloads the old copy in the background, so loading can need a retry.
+  launchctl bootout "gui/$uid/$REMIND_LABEL" >/dev/null 2>&1
+  for try in 1 2 3 4 5; do
+    launchctl bootstrap "gui/$uid" "$REMIND_PLIST" >/dev/null 2>&1
+    reminder_loaded && break
+    [ "$try" -lt 5 ] && sleep 1
+  done
+  reminder_loaded || fail "macOS did not load the reminder, so it will NOT run.
+Check System Settings > General > Login Items & Extensions, then try again."
+  say "${GRN}The reminder is running.${RST} If Office is behind, it pops up now."
 }
 
 do_remind_off() {
-  title "Remove the monthly Office update reminder"
-  if [ ! -f "$REMIND_PLIST" ] && [ ! -d "$REMIND_DIR" ]; then
-    say "No reminder is set up. Nothing to do."
-    exit 0
+  title "Remove the Office update reminder"
+  if [ ! -f "$REMIND_PLIST" ] && [ ! -d "$REMIND_DIR" ] && ! reminder_loaded; then
+    say "No reminder is set up."
+    return 0
   fi
-  say "This removes:"
-  say "  ${DIM}$REMIND_PLIST${RST}"
-  say "  ${DIM}$REMIND_DIR${RST}"
-  say "Your AutoUpdate backup in $BACKUP_BASE is not touched."
   ask_enter_or_esc "Press Enter to remove the reminder, or Esc to cancel." || cancelled
-
-  can_manage_services && run launchctl bootout "gui/$(id -u)/$REMIND_LABEL" >/dev/null 2>&1
-  run rm -f "$REMIND_PLIST"
-  run rm -rf "$REMIND_DIR"
-  say ""
-  say "${GRN}Reminder removed.${RST} Remember to update Office yourself:"
-  say "  ${CYN}$UPDATE_URL${RST}"
-  say ""
-  say "Thank you."
-}
-
-do_update_cycle() {
-  local flags="" rc
-  [ "$DRY_RUN" -eq 1 ] && flags="--dry-run"
-
-  title "Monthly Office update  (3 steps, about 10 minutes)"
-  say "  1. Turn automatic updates back on (restore from backup)"
-  say "  2. Install the latest Office updates"
-  say "  3. Turn automatic updates off again"
-  say ""
-  say "  Save your work and quit Word, Excel, PowerPoint and Outlook first."
-  ask_enter_or_esc "Press Enter to start, or Esc to cancel." || cancelled
-
-  # Step 1
-  title "Step 1 of 3: Turn automatic updates back on"
-  if mau_installed; then
-    say "AutoUpdate is already in place. Skipping."
-  elif [ -n "$(latest_backup)" ]; then
-    bash "$SELF" --restore --yes $flags; rc=$?
-    [ "$rc" -ne 0 ] && fail "Restore did not finish. Nothing else was changed."
-  else
-    warn "No backup found, so AutoUpdate cannot be switched back on."
-    say "Download and install the latest update from Microsoft instead:"
-    say "  ${CYN}$UPDATE_URL${RST}"
-    can_use_mac_gui && open "$UPDATE_URL"
-    ask_enter_or_esc "Press Enter once the update is installed, or Esc to stop." || cancelled
-    mark_done
-    say ""
-    say "${GRN}Done for this month.${RST} Next reminder: $(next_reminder_text)"
-    exit 0
-  fi
-
-  # Step 2
-  title "Step 2 of 3: Install the updates"
-  if can_use_mac_gui && [ "$DRY_RUN" -eq 0 ]; then
-    open "${ROOT}${PATHS[0]}" 2>/dev/null
-  fi
-  say "  The Microsoft AutoUpdate window is opening."
-  say "  Click ${BOLD}Update${RST} (or ${BOLD}Update All${RST}) and wait until every app says it is up to date."
-  say "  It may update itself first and ask you to check again. That is normal."
-  local saved_yes=$ASSUME_YES; ASSUME_YES=0
-  if ! ask_enter_or_esc "Press Enter when the updates have finished, or Esc to stop here."; then
-    warn "Stopped. Automatic updates are ON right now."
-    say "To turn them off again, run:  ${CYN}'$SELF' --remove${RST}"
-    exit 2
-  fi
-  ASSUME_YES=$saved_yes
-  mark_done
-
-  # Step 3
-  title "Step 3 of 3: Turn automatic updates off again"
-  bash "$SELF" --remove --yes $flags; rc=$?
-
-  say ""
-  if [ "$rc" -eq 0 ]; then
-    say "${GRN}All done for this month.${RST}"
-  else
-    warn "Office is updated, but turning updates off again did not fully finish."
-    say "Run this to try again:  ${CYN}'$SELF' --remove${RST}"
-  fi
-  [ -f "$REMIND_PLIST" ] && say "Next reminder: $(next_reminder_text)"
-  exit "$rc"
+  launchctl bootout "gui/$(id -u)/$REMIND_LABEL" >/dev/null 2>&1
+  rm -f "$REMIND_PLIST"
+  rm -rf "$REMIND_DIR"
+  say "${GRN}Reminder removed.${RST} Run --status now and then to stay current."
 }
 
 # ---------------------------------------------------------------------------
-# Friendly menu (no options given, e.g. double-clicked from Finder)
+# Menu
 # ---------------------------------------------------------------------------
-read_choice() {
-  local key
-  IFS= read -rsn1 key </dev/tty || { CHOICE="q"; return; }
-  if [ "$key" = $'\e' ]; then
-    while IFS= read -rsn1 -t 1 _ </dev/tty; do :; done
-    key="q"
-  fi
-  CHOICE=$(printf '%s' "$key" | tr 'Q' 'q')
-}
-
-pause_for_menu() {
-  printf '\n%sPress any key to return to the menu.%s' "$DIM" "$RST"
-  IFS= read -rsn1 _ </dev/tty
-  printf '\n'
-}
-
-show_menu() {
-  local updates reminder line
-  if mau_installed; then updates="${YEL}ON${RST}  (Office updates itself)"
-  else                   updates="${GRN}OFF${RST} (components are in backup)"; fi
-  if [ -f "$REMIND_PLIST" ]; then reminder="set, next: $(next_reminder_text)"
-  else                           reminder="${DIM}not set${RST}"; fi
-  line="=================================================================="
-
-  printf '\n%s%s%s\n' "$BOLD" "$line" "$RST"
-  printf '%s   Microsoft AutoUpdate Remover   v%s%s\n' "$BOLD" "$VERSION" "$RST"
-  printf '%s%s%s\n' "$BOLD" "$line" "$RST"
-  say "   Automatic updates:  $updates"
-  say "   Monthly reminder:   $reminder"
-  say ""
-  say "   ${BOLD}1${RST}  Turn OFF automatic updates      (backup kept, can be undone)"
-  say "   ${BOLD}2${RST}  Turn ON automatic updates       (restore from backup)"
-  say "   ${BOLD}3${RST}  Update Office now               (on > update > off, ~10 min)"
-  if [ -f "$REMIND_PLIST" ]; then
-    say "   ${BOLD}4${RST}  Remove the monthly reminder"
-  else
-    say "   ${BOLD}4${RST}  Set up a monthly reminder       (2nd Wednesday, 10:00)"
-  fi
-  say "   ${BOLD}5${RST}  Preview option 1 only           (dry run, changes nothing)"
-  say "   ${BOLD}6${RST}  Help"
-  say "   ${BOLD}Q${RST}  Quit"
-  printf '\n%sPress 1-6, or Q / Esc to quit.%s ' "$CYN" "$RST"
-}
+show_help() { awk 'NR > 2 && /^#/ { sub(/^# ?/, ""); print; next } NR > 2 { exit }' "$SELF"; }
 
 do_menu() {
-  local help_file
+  local key mau reminder help_file
   help_file="$(dirname "$SELF")/Help.txt"
-  if [ "$(id -u)" -eq 0 ] && [ -z "$ROOT" ]; then
-    warn "You started this with sudo. That is not needed: the script asks for"
-    warn "your password only when a step needs it. The reminder (option 4)"
-    warn "will not work under sudo."
-  fi
   while :; do
-    show_menu
-    read_choice
-    printf '%s\n' "$CHOICE"
-    case "$CHOICE" in
-      1) bash "$SELF" --remove ;;
-      2) bash "$SELF" --restore ;;
-      3) bash "$SELF" --update-cycle ;;
-      4) if [ -f "$REMIND_PLIST" ]; then bash "$SELF" --remind-off; else bash "$SELF" --remind; fi ;;
-      5) bash "$SELF" --remove --dry-run ;;
-      6) if [ -f "$help_file" ] && can_use_mac_gui; then
-           open "$help_file"; say "Help opened in TextEdit."
-         else
-           show_help_inline
-         fi ;;
-      q|"")
-         [ "$CHOICE" = "" ] && continue
-         say ""
-         say "Goodbye. You can close this window."
-         exit 0 ;;
+    if mau_present; then mau="${YEL}installed${RST}"; else mau="${GRN}not installed${RST}"; fi
+    if reminder_loaded; then reminder="${GRN}running${RST}"; else reminder="${DIM}not running${RST}"; fi
+    title "=================================================================="
+    say   "${BOLD}   Microsoft AutoUpdate Remover   v$VERSION${RST}"
+    say   "${BOLD}==================================================================${RST}"
+    say "   Microsoft AutoUpdate:  $mau"
+    say "   Update reminder:       $reminder"
+    say ""
+    say "   ${BOLD}1${RST}  Check Office versions           (changes nothing)"
+    say "   ${BOLD}2${RST}  Update Office now               (without AutoUpdate)"
+    say "   ${BOLD}3${RST}  Remove Microsoft AutoUpdate"
+    if reminder_loaded; then say "   ${BOLD}4${RST}  Remove the update reminder"
+    else                     say "   ${BOLD}4${RST}  Set up the update reminder"; fi
+    say "   ${BOLD}5${RST}  Put Microsoft AutoUpdate back   (fresh copy from Microsoft)"
+    say "   ${BOLD}6${RST}  Help"
+    say "   ${BOLD}Q${RST}  Quit"
+    printf '\n%sPress 1-6, or Q / Esc to quit.%s ' "$CYN" "$RST"
+    IFS= read -rsn1 key </dev/tty || return 0
+    printf '%s\n' "${key//[!0-9a-zA-Z]/}"
+    case "$key" in
+      1) bash "$SELF" --status ;;
+      2) bash "$SELF" --update ;;
+      3) bash "$SELF" --remove ;;
+      4) if reminder_loaded; then bash "$SELF" --remind-off; else bash "$SELF" --remind; fi ;;
+      5) bash "$SELF" --enable-updates ;;
+      6) if [ -f "$help_file" ]; then open "$help_file"; else show_help; fi ;;
+      q|Q|$'\e') say "Goodbye. You can close this window."; return 0 ;;
       *) continue ;;
     esac
-    pause_for_menu
+    printf '\n%sPress any key to return to the menu.%s' "$DIM" "$RST"
+    IFS= read -rsn1 _ </dev/tty
+    printf '\n'
   done
-}
-
-show_help_inline() {
-  awk 'NR > 2 && /^#/ { sub(/^# ?/, ""); print; next } NR > 2 { exit }' "$SELF"
 }
 
 # ---------------------------------------------------------------------------
@@ -785,37 +631,43 @@ show_help_inline() {
 # ---------------------------------------------------------------------------
 SELF="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
 MODE="menu"
-NO_BACKUP=0
 for arg in "$@"; do
   case "$arg" in
     --dry-run)        DRY_RUN=1 ;;
+    --status)         MODE="status" ;;
+    --update)         MODE="update" ;;
     --remove)         MODE="remove" ;;
-    --restore)        MODE="restore" ;;
-    --no-backup)      NO_BACKUP=1 ;;
+    --enable-updates) MODE="enable" ;;
     --remind)         MODE="remind" ;;
     --remind-off)     MODE="remind-off" ;;
-    --update-cycle)   MODE="cycle" ;;
-    --reminder-check) MODE="check" ;;     # used by the schedule, not by you
-    --yes)            ASSUME_YES=1 ;;     # used by --update-cycle, not by you
-    -h|--help)        show_help ;;
+    --reminder-check) MODE="check" ;;     # used by the schedule
+    --yes)            ASSUME_YES=1 ;;     # used by the automated tests
+    --update-cycle)   fail "--update-cycle was replaced by --update in version 3." ;;
+    --restore)        fail "--restore was replaced by --enable-updates in version 3." ;;
+    --no-backup)      fail "--no-backup is gone: version 3 makes no backups. Use --remove." ;;
+    -h|--help)        show_help; exit 0 ;;
     *)                fail "Unknown option: $arg  (try --help)" ;;
   esac
 done
 
-[ "$MODE" = "restore" ] && [ "$NO_BACKUP" -eq 1 ] && fail "--restore and --no-backup cannot be used together."
-if [ -z "$ROOT" ] && [ "$(uname -s)" != "Darwin" ]; then
-  fail "This script is for macOS only."
+[ "$(uname -s)" = "Darwin" ] || fail "This script is for macOS only."
+if [ "$DRY_RUN" -eq 1 ]; then
+  case "$MODE" in update|remove|enable) ;; *) fail "--dry-run works with --update, --remove or --enable-updates." ;; esac
 fi
-if [ "$MODE" != "check" ]; then
-  { : </dev/tty; } 2>/dev/null || fail "This script needs an interactive Terminal (it asks you to confirm)."
-fi
+case "$MODE" in
+  check|status) ;;
+  *) if [ "$ASSUME_YES" -eq 0 ] && ! { : </dev/tty; } 2>/dev/null; then
+       fail "This script needs an interactive Terminal (it asks you to confirm)."
+     fi ;;
+esac
 
 case "$MODE" in
-  restore)    do_restore ;;
+  status)     do_status ;;
+  update)     do_update ;;
+  remove)     do_remove ;;
+  enable)     do_enable_updates ;;
   remind)     do_remind_install ;;
   remind-off) do_remind_off ;;
-  cycle)      do_update_cycle ;;
   check)      do_reminder_check ;;
-  remove)     do_remove ;;
   *)          do_menu ;;
 esac
