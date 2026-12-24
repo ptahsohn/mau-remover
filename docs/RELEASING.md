@@ -6,7 +6,7 @@
 2. **Add an entry** at the top of `CHANGELOG.md`.
 3. **Check locally**:
    ```bash
-   shellcheck -s bash src/ms_autoupdate_removal.sh build_dmg.sh
+   shellcheck -s bash src/ms_autoupdate_removal.sh build_dmg.sh tests/real_mac.sh
    python3 -m unittest discover -s tests -v
    bash build_dmg.sh        # then open dist/*.dmg and try it
    ```

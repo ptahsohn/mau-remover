@@ -2,6 +2,30 @@
 
 All notable changes to this project. Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [Semantic Versioning](https://semver.org/).
 
+## [3.0.0] - Unreleased
+
+Office is now updated **without** Microsoft AutoUpdate, instead of bringing it back every month.
+
+### Added
+- `--status`: compares the installed Office versions with Microsoft's latest.
+- `--update`: downloads Microsoft's own packages, checks that Microsoft signed them, installs them with the AutoUpdate component left out, then reads the versions again to confirm.
+- `--enable-updates`: installs a fresh AutoUpdate from Microsoft (the way back).
+- A CI job that runs the real installer and `launchctl` on a Mac.
+
+### Changed
+- **Breaking:** `--remove` deletes AutoUpdate instead of moving it to a backup.
+- The reminder appears only when a main Office release is newer than yours, not on a fixed date. Setup fails with a message if macOS did not load it.
+- *Start update* no longer needs permission to control Terminal.
+
+### Removed
+- **Breaking:** `--restore`, `--no-backup` and `--update-cycle`. Each prints what replaces it.
+- The "Already done" button and the `last_done` marker, which could record an update that never happened.
+
+### Fixed
+- The 2nd-Wednesday reminder could fire before that month's security fixes were released.
+- Retrying a partly failed removal split the backup, and restore then reported success with 1 of 4 parts back.
+- Restore trusted a folder that other programs could create first.
+
 ## [2.2.0] - 2026-12-04
 
 ### Added

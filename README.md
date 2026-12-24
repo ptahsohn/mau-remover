@@ -1,10 +1,10 @@
 # Microsoft AutoUpdate Remover
 
-A friendly, **reversible** way to turn off Microsoft AutoUpdate (MAU) for Office on macOS, with a monthly reminder so you still install security fixes on your own schedule.
+Keeps Office for Mac up to date **without** Microsoft AutoUpdate (MAU). It removes the updater, tells you when Office is really out of date, and installs Microsoft's own packages with AutoUpdate left out.
 
 ![The disk image window](docs/images/dmg-window.png)
 
-> **Read this first.** With automatic updates off, Word, Excel, PowerPoint and Outlook stop receiving security fixes on their own. This tool is built around updating *on your terms*, not never. Use the monthly reminder (menu option 4).
+> **Read this first.** Without AutoUpdate, Office gets security fixes only when you run an update. Set up the reminder (menu option 4). AutoUpdate also serves Microsoft Defender, Company Portal and Windows App; this tool does not update those.
 
 ---
 
@@ -14,9 +14,9 @@ A friendly, **reversible** way to turn off Microsoft AutoUpdate (MAU) for Office
 - [Quick start](#quick-start)
 - [The menu](#the-menu)
 - [Command-line options](#command-line-options)
-- [The four components](#the-four-components)
+- [Requirements](#requirements)
 - [How it works](#how-it-works)
-- [Turning updates back on](#turning-updates-back-on)
+- [Turning automatic updates back on](#turning-automatic-updates-back-on)
 - [Troubleshooting](#troubleshooting)
 - [Development](#development)
 - [Project layout](#project-layout)
@@ -25,12 +25,10 @@ A friendly, **reversible** way to turn off Microsoft AutoUpdate (MAU) for Office
 
 ## What it does
 
-- **Turns off** automatic Office updates by stopping MAU's background services and **moving** its four components into a backup folder (`/Users/Shared/MAU_Backup/<date-time>/`). Nothing is deleted unless you ask for it.
-- **Turns updates back on** at any time from that backup (`--restore`).
-- **Updates Office when you choose**: one guided routine turns updates on, opens the updater, then turns them off again.
-- **Reminds you monthly**: a pop-up on the 2nd Wednesday of each month (the week Microsoft usually ships fixes), with a *Start update* button.
-
-Office itself keeps working normally the whole time.
+- **Checks** your Word, Excel, PowerPoint, Outlook and OneNote versions against Microsoft's latest.
+- **Updates** the ones that are behind, using Microsoft's signed packages, without installing AutoUpdate.
+- **Removes AutoUpdate**: its background services and its four components.
+- **Reminds you** only when a newer main Office release exists.
 
 ## Quick start
 
@@ -56,76 +54,75 @@ bash src/ms_autoupdate_removal.sh
 
 ```
 ==================================================================
-   Microsoft AutoUpdate Remover   v2.2
+   Microsoft AutoUpdate Remover   v3.0
 ==================================================================
-   Automatic updates:  ON  (Office updates itself)
-   Monthly reminder:   not set
+   Microsoft AutoUpdate:  not installed
+   Update reminder:       running
 
-   1  Turn OFF automatic updates      (backup kept, can be undone)
-   2  Turn ON automatic updates       (restore from backup)
-   3  Update Office now               (on > update > off, ~10 min)
-   4  Set up a monthly reminder       (2nd Wednesday, 10:00)
-   5  Preview option 1 only           (dry run, changes nothing)
+   1  Check Office versions           (changes nothing)
+   2  Update Office now               (without AutoUpdate)
+   3  Remove Microsoft AutoUpdate
+   4  Remove the update reminder
+   5  Put Microsoft AutoUpdate back   (fresh copy from Microsoft)
    6  Help
    Q  Quit
 ```
 
-Every action shows you what it will change and waits for **Enter**. **Esc** cancels at any question.
+Everything that changes your Mac asks first: **Enter** continues, **Esc** cancels.
 
 ## Command-line options
 
 | Option | What it does |
 |---|---|
 | *(none)* | Opens the menu |
-| `--remove` | Turn off automatic updates (components moved to backup) |
-| `--remove --dry-run` | Show what would change, change nothing |
-| `--remove --no-backup` | Delete permanently, with no undo |
-| `--restore` | Put the newest backup back and restart the services |
-| `--update-cycle` | Guided update: restore → update → remove |
-| `--remind` | Install the monthly reminder (run without sudo) |
-| `--remind-off` | Remove the reminder |
+| `--status` | Compare installed and latest versions |
+| `--update` | Update the Office apps that are behind |
+| `--remove` | Remove Microsoft AutoUpdate |
+| `--enable-updates` | Install a fresh AutoUpdate from Microsoft |
+| `--remind` / `--remind-off` | Set up or remove the reminder (run without sudo) |
+| `--dry-run` | With `--update`, `--remove` or `--enable-updates`: change nothing |
 | `--help` | Show usage |
 
-## The four components
+## Requirements
 
-| # | File | Role |
-|---|---|---|
-| 1 | `/Library/Application Support/Microsoft/MAU2.0/Microsoft AutoUpdate.app` | The updater app |
-| 2 | `/Library/LaunchAgents/com.microsoft.update.agent.plist` | Starts update checks at each login |
-| 3 | `/Library/LaunchDaemons/com.microsoft.autoupdate.helper.plist` | Starts the helper as a system service |
-| 4 | `/Library/PrivilegedHelperTools/com.microsoft.autoupdate.helper` | Installs updates with administrator rights |
+- macOS 15 or later (current Office builds need it).
+- Office installed from Microsoft: Microsoft 365, Office 2024, or Office LTSC for Mac 2024 or 2021. Microsoft uses [the same installer](https://learn.microsoft.com/deployoffice/mac/deployment-options-for-office-for-mac) for subscriptions and LTSC. Your license is not touched.
+- Apps from the Mac App Store are skipped, because the App Store updates them.
 
 ## How it works
 
-**Removal**
-1. Stops the services (`launchctl bootout`) and any running updater processes. Deleting the files alone would leave them running until the next restart.
-2. Moves each component into `/Users/Shared/MAU_Backup/<date-time>/`, keeping its original folder structure, and writes a `manifest.txt` listing what was moved.
-3. Checks that each item is really gone and reports *Removed*, *Not found* or *Failed*.
+**Update**
+1. Reads each app's version and asks Microsoft's permanent download links for the latest one.
+2. Downloads the packages over HTTPS, from Microsoft addresses only.
+3. Copies each package to a folder only root can write to, then checks that Microsoft signed it.
+4. Runs Apple's `installer` with the `com.microsoft.autoupdate` part switched off.
+5. Reads the versions again. An update counts only if the version on disk changed. If a package brought AutoUpdate back, it is removed.
 
-**Restore** moves the items from the newest backup back into place, sets their ownership back to `root:wheel`, and starts the services again.
+**Remove** stops the services and deletes these four items:
 
-**Reminder** installs a per-user LaunchAgent (`~/Library/LaunchAgents/local.office-update-reminder.plist`) and a copy of the script in `~/Library/Application Support/MAU-Reminder/`, so the reminder keeps working after you eject the disk image. It checks daily at 10:00 and at each login, and shows the pop-up only if:
-- automatic updates are off, **and**
-- today is on or after the 2nd Wednesday of the month, **and**
-- you haven't done this month's update yet.
+| File | Role |
+|---|---|
+| `/Library/Application Support/Microsoft/MAU2.0/Microsoft AutoUpdate.app` | The updater app |
+| `/Library/LaunchAgents/com.microsoft.update.agent.plist` | Starts update checks at login |
+| `/Library/LaunchDaemons/com.microsoft.autoupdate.helper.plist` | Starts the helper as a system service |
+| `/Library/PrivilegedHelperTools/com.microsoft.autoupdate.helper` | Installs updates with administrator rights |
 
-So a Mac that was off on the day still gets reminded later.
+**Reminder** installs a per-user LaunchAgent and a copy of the script in `~/Library/Application Support/MAU-Reminder/`. It checks daily at 10:00 and at login. The pop-up appears only when AutoUpdate is absent and a main release is newer than yours (16.117 → 16.118). Microsoft also ships small builds almost weekly. Those stay silent, but `--update` installs them.
 
-## Turning updates back on
+## Turning automatic updates back on
 
-- Menu option **2** (or `--restore`), or
-- download the latest update from Microsoft: <https://learn.microsoft.com/en-us/officeupdates/update-history-office-for-mac>
+Menu option **5** (or `--enable-updates`) downloads the current AutoUpdate from Microsoft.
 
-Installing or updating Office with Microsoft's own installer puts AutoUpdate back. Run option 1 again afterwards if you want it off.
+Installing Office yourself with Microsoft's installer also brings AutoUpdate back. Choose option 3 afterwards to remove it.
 
 ## Troubleshooting
 
 | Problem | Fix |
 |---|---|
 | *"cannot be opened because it is from an unidentified developer"* | System Settings → Privacy & Security → **Open Anyway** |
-| An item shows **Failed** | Give Terminal Full Disk Access (System Settings → Privacy & Security → Full Disk Access), then try again |
-| The reminder's *Start update* button does nothing | System Settings → Privacy & Security → Automation → allow control of **Terminal** |
-| You pressed Esc during *Update Office now* | Updates are **on**. Choose option 1 to turn them off again |
+| *Could not remove* or an app shows **Failed** | Allow Terminal under System Settings → Privacy & Security → App Management (or Full Disk Access), then try again |
+| *macOS did not load the reminder* | Check System Settings → General → Login Items & Extensions, then set it up again |
+| *Some versions could not be checked* | Check your connection. The tool needs `go.microsoft.com` and `res.public.onecdn.static.microsoft` |
 | `build_dmg.sh` says Finder could not arrange the window | The `.dmg` still works. Allow Terminal to control Finder (Privacy & Security → Automation) and build again for the styled window |
 
 ## Development
@@ -134,7 +131,7 @@ Requirements: bash 3.2 or later (the macOS default), Python 3.9 or later for the
 
 ```bash
 # Lint
-shellcheck -s bash src/ms_autoupdate_removal.sh build_dmg.sh
+shellcheck -s bash src/ms_autoupdate_removal.sh build_dmg.sh tests/real_mac.sh
 
 # Tests (run on Linux or macOS; they never touch the real /Library)
 python3 -m unittest discover -s tests -v
@@ -146,9 +143,9 @@ bash build_dmg.sh
 python3 tools/make_assets.py
 ```
 
-The tests set `MAU_TEST_ROOT` (a fake folder tree) and `HOME`, and drive the script through a pseudo-terminal, so the Enter/Esc prompts behave as they do in Terminal. macOS-only commands are skipped in that mode.
+The tests replace every macOS command that could change the system with a stand-in, and redirect `/Applications` and `/Library` to a temporary folder. `tests/real_mac.sh` does the real thing on a throwaway CI Mac: it installs Word, puts AutoUpdate back, removes it, and loads the reminder.
 
-GitHub Actions ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs the lint and the tests on Linux and macOS, then builds the `.dmg` on every push. Pushing a `v*` tag publishes a release. See [docs/RELEASING.md](docs/RELEASING.md).
+GitHub Actions ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs all of this, then builds the `.dmg`. Pushing a `v*` tag publishes a release. See [docs/RELEASING.md](docs/RELEASING.md).
 
 ## Project layout
 
@@ -159,7 +156,9 @@ GitHub Actions ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs the
 │   └── Help.txt                   # shipped inside the disk image
 ├── assets/                        # icons and the disk image background
 ├── build_dmg.sh                   # builds dist/Microsoft AutoUpdate Remover.dmg
-├── tests/test_script.py           # automated tests
+├── tests/
+│   ├── test_script.py             # automated tests
+│   └── real_mac.sh                # end-to-end check, CI only
 ├── tools/make_assets.py           # regenerates the artwork
 ├── docs/
 │   ├── RELEASING.md

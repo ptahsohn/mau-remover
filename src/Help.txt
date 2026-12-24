@@ -2,12 +2,9 @@ MICROSOFT AUTOUPDATE REMOVER - HELP
 ===================================
 
 WHAT IT DOES
-  Stops Microsoft AutoUpdate from updating Office (Word, Excel, PowerPoint,
-  Outlook) on its own. Office keeps working. Nothing is deleted: the update
-  components are moved to a backup folder, so you can switch updates back
-  on at any time.
-
-  Backup folder:  /Users/Shared/MAU_Backup/
+  Keeps Word, Excel, PowerPoint, Outlook and OneNote up to date without
+  Microsoft AutoUpdate, the program that nags you. It installs Microsoft's
+  own packages with AutoUpdate left out.
 
 
 HOW TO START
@@ -16,75 +13,44 @@ HOW TO START
 
   - You do NOT need sudo. When a step needs it, macOS asks for your
     login password. Nothing appears on screen while you type it.
-  - Press Esc at any question to cancel. Nothing changes unless you
-    press Enter to confirm.
+  - Press Esc at any question to cancel.
 
 
 THE MENU
-  1  Turn OFF automatic updates   Moves the 4 components to the backup.
-  2  Turn ON automatic updates    Puts them back from the backup.
-  3  Update Office now            Turns updates on, opens the updater so
-                                  you can install everything, then turns
-                                  updates off again. About 10 minutes.
-  4  Monthly reminder             A pop-up on the 2nd Wednesday of each
-                                  month (10:00) with a "Start update"
-                                  button that runs option 3 for you.
-  5  Preview                      Shows what option 1 would do without
-                                  changing anything.
-  6  Help                         Opens this file.
+  1  Check Office versions      Compares yours with Microsoft's latest.
+                                Changes nothing.
+  2  Update Office now          Downloads and installs what is behind.
+                                Each app can be over 1 GB.
+  3  Remove AutoUpdate          Stops it and deletes its 4 components.
+  4  Update reminder            A pop-up, only when a newer main Office
+                                release exists.
+  5  Put AutoUpdate back        Installs a fresh copy from Microsoft.
+  6  Help                       Opens this file.
   Q  Quit
 
 
-THE 4 COMPONENTS
-  1. Microsoft AutoUpdate.app
-     /Library/Application Support/Microsoft/MAU2.0/
-     The updater app itself.
-
-  2. com.microsoft.update.agent.plist
-     /Library/LaunchAgents/
-     Starts the update check in the background at every login.
-
-  3. com.microsoft.autoupdate.helper.plist
-     /Library/LaunchDaemons/
-     Starts the helper below as a system service at startup.
-
-  4. com.microsoft.autoupdate.helper
-     /Library/PrivilegedHelperTools/
-     Runs with administrator rights so updates install silently.
-
-
 IMPORTANT: SECURITY
-  With automatic updates off, Office stops receiving security fixes on
-  its own. Update about once a month: use option 3, or let the monthly
-  reminder (option 4) prompt you.
+  Without AutoUpdate, Office gets security fixes only when you run
+  option 2. Set up the reminder (option 4).
 
-  To update by hand instead, download from Microsoft:
-  https://learn.microsoft.com/en-us/officeupdates/update-history-office-for-mac
-
-  Installing or updating Office with Microsoft's installer puts
-  AutoUpdate back. Run option 1 again afterwards if you want it off.
+  AutoUpdate also updates Microsoft Defender, Company Portal and Windows
+  App. This tool does not. Keep AutoUpdate if you rely on those.
 
 
 IF SOMETHING GOES WRONG
   "cannot be opened because it is from an unidentified developer"
       Open System Settings > Privacy & Security, scroll down, and click
-      "Open Anyway" next to the message. This only happens if the disk
-      image was downloaded or copied from another Mac.
+      "Open Anyway".
 
-  The reminder's "Start update" button does nothing
-      macOS blocked it from opening Terminal. Go to System Settings >
-      Privacy & Security > Automation and allow it to control Terminal.
+  "Could not remove", or an app shows "Failed"
+      Allow Terminal under System Settings > Privacy & Security > App
+      Management (or Full Disk Access), then try again.
 
-  An item shows "Failed"
-      Give Terminal Full Disk Access (System Settings > Privacy &
-      Security > Full Disk Access), then try again.
-
-  You stopped in the middle of option 3
-      Automatic updates are ON. Choose option 1 to turn them off again.
+  "macOS did not load the reminder"
+      Check System Settings > General > Login Items & Extensions, then
+      choose option 4 again.
 
 
 AFTER YOU ARE DONE
-  You can eject this disk image. The monthly reminder keeps its own copy
-  of the script in:
+  You can eject this disk image. The reminder keeps its own copy in:
   ~/Library/Application Support/MAU-Reminder/
-  To remove the reminder, open the menu again and choose 4.
